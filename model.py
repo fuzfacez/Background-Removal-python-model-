@@ -1,185 +1,186 @@
-import os
-import cv2
 import torch
 import torch.nn as nn
 import torch.optim as optim
+from torch.utils.data import DataLoader, Dataset
 from torchvision import transforms
-from torch.utils.data import DataLoader
-from torchvision.models.segmentation import deeplabv3_resnet50
-import matplotlib.pyplot as plt
+from torchvision.transforms import functional as F
+from PIL import Image
+import os
 import numpy as np
+import matplotlib.pyplot as plt
 
-# Параметры
-batch_size = 8
-num_epochs = 20
-learning_rate = 0.001
-device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-print(f"Using device: {device}")
-print("CUDA available:", torch.cuda.is_available())
-print("CUDA version:", torch.version.cuda)
-print("Device name:", torch.cuda.get_device_name(0) if torch.cuda.is_available() else "No GPU")
-
-# Датасет
-class CustomDataset(torch.utils.data.Dataset):
+# Dataset class
+class SegmentationDataset(Dataset):
     def __init__(self, image_dir, mask_dir, transform=None):
         self.image_dir = image_dir
         self.mask_dir = mask_dir
-        self.image_names = os.listdir(image_dir)
         self.transform = transform
+        self.images = os.listdir(image_dir)
 
     def __len__(self):
-        return len(self.image_names)
+        return len(self.images)
 
     def __getitem__(self, idx):
-        image_path = os.path.join(self.image_dir, self.image_names[idx])
-        mask_path = os.path.join(self.mask_dir, self.image_names[idx])
-        image = cv2.imread(image_path)
-        mask = cv2.imread(mask_path, cv2.IMREAD_GRAYSCALE)
+        img_path = os.path.join(self.image_dir, self.images[idx])
+        mask_path = os.path.join(self.mask_dir, self.images[idx])
+        image = Image.open(img_path).convert("RGB")
+        mask = Image.open(mask_path).convert("L")
 
         if self.transform:
-            image = self.transform(image)
-            mask = self.transform(mask)
-
-        mask = mask.squeeze(0)  # Убираем лишний канал
+            image, mask = self.transform(image, mask)
         return image, mask
 
-# Трансформации для данных
-transform = transforms.Compose([
-    transforms.ToPILImage(),
-    transforms.Resize((256, 256)),
-    transforms.ToTensor()
-])
+# Transform pipeline
+class TransformPipeline:
+    def __init__(self):
+        self.resize = transforms.Resize((128, 128))
+        self.image_transform = transforms.Compose([
+            self.resize,
+            transforms.RandomHorizontalFlip(),
+            transforms.RandomRotation(15),
+            transforms.ToTensor(),
+            transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225]),
+        ])
+        self.mask_transform = transforms.Compose([
+            self.resize,
+            transforms.ToTensor(),
+        ])
 
-# Загрузка данных
-train_dataset = CustomDataset("C:/Users/YaTvoyLogic/Desktop/aiproj/orig", "C:/Users/YaTvoyLogic/Desktop/aiproj/masks", transform=transform)
-train_loader = DataLoader(train_dataset, batch_size=batch_size, shuffle=True)
+    def __call__(self, image, mask):
+        image = self.image_transform(image)
+        mask = self.mask_transform(mask)
+        mask = torch.round(mask)  # Binary mask
+        return image, mask
 
-# Модель
-model = deeplabv3_resnet50(pretrained=True)  # Предобученная модель
-model.classifier[4] = nn.Conv2d(256, 1, kernel_size=1)  # Один канал на выходе
-model = model.to(device)
+# UNet model
+class UNet(nn.Module):
+    def __init__(self):
+        super(UNet, self).__init__()
+        self.encoder1 = self.conv_block(3, 64)
+        self.encoder2 = self.conv_block(64, 128)
+        self.encoder3 = self.conv_block(128, 256)
+        self.encoder4 = self.conv_block(256, 512)
 
-# Оптимизатор и функция потерь
-criterion = nn.BCEWithLogitsLoss()
-optimizer = optim.Adam(model.parameters(), lr=learning_rate)
+        self.middle = self.conv_block(512, 1024)
 
-# Массивы для хранения потерь и точности
-train_losses = []
-train_accuracies = []
+        self.decoder4 = self.upconv_block(1024, 512)
+        self.decoder3 = self.upconv_block(512, 256)
+        self.decoder2 = self.upconv_block(256, 128)
+        self.decoder1 = self.upconv_block(128, 64)
 
-# Тренировка
-for epoch in range(num_epochs):
+        self.final_conv = nn.Conv2d(64, 1, kernel_size=1)
+        self.sigmoid = nn.Sigmoid()
+
+    def conv_block(self, in_channels, out_channels):
+        return nn.Sequential(
+            nn.Conv2d(in_channels, out_channels, kernel_size=3, padding=1),
+            nn.BatchNorm2d(out_channels),
+            nn.ReLU(inplace=True),
+            nn.Conv2d(out_channels, out_channels, kernel_size=3, padding=1),
+            nn.BatchNorm2d(out_channels),
+            nn.ReLU(inplace=True),
+            nn.MaxPool2d(2)
+        )
+
+    def upconv_block(self, in_channels, out_channels):
+        return nn.Sequential(
+            nn.ConvTranspose2d(in_channels, out_channels, kernel_size=2, stride=2),
+            nn.ReLU(inplace=True)
+        )
+
+    def forward(self, x):
+        e1 = self.encoder1(x)
+        e2 = self.encoder2(e1)
+        e3 = self.encoder3(e2)
+        e4 = self.encoder4(e3)
+
+        middle = self.middle(e4)
+
+        d4 = self.decoder4(middle) + e4
+        d3 = self.decoder3(d4) + e3
+        d2 = self.decoder2(d3) + e2
+        d1 = self.decoder1(d2) + e1
+
+        out = self.final_conv(d1)
+        return self.sigmoid(out)
+
+# Combined loss function
+class CombinedLoss(nn.Module):
+    def __init__(self):
+        super(CombinedLoss, self).__init__()
+        self.bce = nn.BCELoss()
+
+    def forward(self, pred, target):
+        bce_loss = self.bce(pred, target)
+        dice_loss = 1 - (2 * (pred * target).sum() + 1) / (pred.sum() + target.sum() + 1)
+        focal_loss = (1 - pred) ** 2 * target * torch.log(pred + 1e-6)
+        return bce_loss + dice_loss + focal_loss.mean()
+
+# Training function
+def train_model():
+    # Parameters
+    image_dir = "C:/python/ml/imagesPackOrig"
+    mask_dir = "C:/python/ml/masks"
+    num_epochs = 20
+    batch_size = 16
+    learning_rate = 1e-4
+
+    # Data preparation
+    transform = TransformPipeline()
+    dataset = SegmentationDataset(image_dir, mask_dir, transform=transform)
+    dataloader = DataLoader(dataset, batch_size=batch_size, shuffle=True)
+
+    # Initialize model, optimizer, and loss
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    model = UNet().to(device)
+    optimizer = optim.Adam(model.parameters(), lr=learning_rate)
+    loss_fn = CombinedLoss()
+
+    # Training
     model.train()
-    running_loss = 0.0
-    correct_pixels = 0
-    total_pixels = 0
+    for epoch in range(num_epochs):
+        epoch_loss = 0
+        for images, masks in dataloader:
+            images, masks = images.to(device), masks.to(device)
 
-    for images, masks in train_loader:
-        images, masks = images.to(device), masks.to(device)  # Перенос данных на GPU
-        optimizer.zero_grad()
-        outputs = model(images)["out"]
+            optimizer.zero_grad()
+            preds = model(images)
+            loss = loss_fn(preds, masks)
 
-        # Проверка и приведение размеров
-        if outputs.shape != masks.shape:
-            masks = masks.view_as(outputs)
+            loss.backward()
+            optimizer.step()
 
-        loss = criterion(outputs, masks.float())
-        loss.backward()
-        optimizer.step()
-        running_loss += loss.item()
+            epoch_loss += loss.item()
 
-        # Считаем точность (binary accuracy)
-        predicted = (torch.sigmoid(outputs) > 0.5).float()
-        correct_pixels += (predicted == masks).sum().item()
-        total_pixels += masks.numel()
+        print(f"Epoch {epoch+1}/{num_epochs}, Loss: {epoch_loss / len(dataloader)}")
 
-    # Сохраняем статистику
-    train_loss = running_loss / len(train_loader)
-    train_losses.append(train_loss)
-    train_accuracy = correct_pixels / total_pixels
-    train_accuracies.append(train_accuracy)
+        # Display sample results after each epoch
+        model.eval()
+        with torch.no_grad():
+            sample_images, sample_masks = next(iter(dataloader))
+            sample_images, sample_masks = sample_images.to(device), sample_masks.to(device)
+            preds = model(sample_images)
+            preds = (preds > 0.5).float()  # Threshold to binarize predictions
 
-    print(f"Epoch {epoch+1}/{num_epochs}, Loss: {train_loss:.4f}, Accuracy: {train_accuracy:.4f}")
+            # Plot results
+            fig, axes = plt.subplots(3, 3, figsize=(10, 10))
+            for i in range(3):
+                axes[i, 0].imshow(sample_images[i].cpu().permute(1, 2, 0))
+                axes[i, 0].set_title("Input Image")
+                axes[i, 0].axis("off")
 
-# Сохранение модели
-torch.save(model.state_dict(), "segmentation_model.pth")
-print("Model saved as 'segmentation_model.pth'.")
+                axes[i, 1].imshow(sample_masks[i].cpu().squeeze(), cmap="gray")
+                axes[i, 1].set_title("Ground Truth")
+                axes[i, 1].axis("off")
 
-# Построение графиков
-def plot_statistics(train_losses, train_accuracies):
-    epochs = range(1, len(train_losses) + 1)
+                axes[i, 2].imshow(preds[i].cpu().squeeze(), cmap="gray")
+                axes[i, 2].set_title("Prediction")
+                axes[i, 2].axis("off")
 
-    # График потерь
-    plt.figure(figsize=(12, 5))
-    plt.subplot(1, 2, 1)
-    plt.plot(epochs, train_losses, label='Training Loss')
-    plt.title('Loss')
-    plt.xlabel('Epochs')
-    plt.ylabel('Loss')
-    plt.legend()
+            plt.tight_layout()
+            plt.show()
+        model.train()
 
-    # График точности
-    plt.subplot(1, 2, 2)
-    plt.plot(epochs, train_accuracies, label='Training Accuracy')
-    plt.title('Accuracy')
-    plt.xlabel('Epochs')
-    plt.ylabel('Accuracy')
-    plt.legend()
-
-    plt.show()
-
-# Вызов функции визуализации
-plot_statistics(train_losses, train_accuracies)
-
-# Проверка на тестовом изображении
-def preprocess_image(image_path):
-    image = cv2.imread(image_path)
-    image = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)  # Преобразование в RGB
-    transform = transforms.Compose([
-        transforms.ToPILImage(),
-        transforms.Resize((256, 256)),
-        transforms.ToTensor()
-    ])
-    image = transform(image)
-    return image.unsqueeze(0)  # Добавить размер батча
-
-def predict_and_visualize(image_path):
-    image = preprocess_image(image_path).to(device)  # Перенос изображения на GPU
-    with torch.no_grad():
-        output = model(image)["out"]
-    predicted_mask = torch.sigmoid(output).squeeze(0).cpu().numpy()  # Преобразование выходных данных
-
-    # Бинаризация предсказанной маски
-    threshold = 0.5
-    binary_mask = (predicted_mask > threshold).astype(np.uint8)
-
-    # Оригинальное изображение
-    original_image = cv2.imread(image_path)
-    original_image = cv2.cvtColor(original_image, cv2.COLOR_BGR2RGB)
-
-    # Визуализация
-    plt.figure(figsize=(10, 5))
-    plt.subplot(1, 3, 1)
-    plt.title("Original Image")
-    plt.imshow(original_image)
-    plt.axis("off")
-
-    plt.subplot(1, 3, 2)
-    plt.title("Predicted Mask")
-    plt.imshow(predicted_mask[0], cmap="gray")
-    plt.axis("off")
-
-    plt.subplot(1, 3, 3)
-    plt.title("Binary Mask")
-    plt.imshow(binary_mask[0], cmap="gray")
-    plt.axis("off")
-
-    plt.show()
-
-# Загрузка модели
-model.load_state_dict(torch.load("segmentation_model.pth"))
-model.eval()  # Переключение модели в режим оценки
-
-# Тестирование
-test_image_path = "C:/Users/YaTvoyLogic/Desktop/aiproj/test/test_image.jpg"  # Укажите путь к тестовому изображению
-predict_and_visualize(test_image_path)
+# Run training
+if __name__ == "__main__":
+    train_model()
